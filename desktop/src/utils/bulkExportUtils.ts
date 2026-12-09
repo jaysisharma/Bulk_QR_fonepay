@@ -23,6 +23,7 @@ import {
   newPdf,
   pdfToBlob,
   toPdfColor,
+  type ColorMode,
   type CardDrawSpec,
   type QrLayer,
   type QrVectorSource,
@@ -42,6 +43,7 @@ export interface BulkExportOptions {
   exportAllSheets?: boolean;
   customQr?: UploadedQrInfo | null;
   dpi?: number;
+  colorMode?: ColorMode;
   onProgress?: (msg: string, percent: number) => void;
   sheetWidthInch?: number;
   sheetHeightInch?: number;
@@ -82,6 +84,7 @@ export function getActiveQrVectorForBulkItem(
     pdfUrl: item.sourcePdfUrl,
     pageIndex: item.sourcePdfPage ?? 0,
     trimFromRasterUrl: layout.autoTrimMargins ? item.rawUrl : null,
+    trimFrac: layout.autoTrimMargins ? item.trimFrac ?? null : null,
     whiteThreshold: layout.whiteThreshold,
   };
 }
@@ -152,6 +155,7 @@ export async function exportBulkSheetAsPdf(
     exportAllSheets = false,
     customQr,
     dpi: exportDpi = 450,
+    colorMode = 'rgb',
     onProgress,
   } = options;
 
@@ -187,6 +191,7 @@ export async function exportBulkSheetAsPdf(
       templateUrl: template.url,
       templatePdfUrl: template.sourcePdfUrl,
       showTemplateImage: layout.showTemplateImage,
+      colorMode,
     },
     exportDpi,
     cellW,
@@ -204,13 +209,13 @@ export async function exportBulkSheetAsPdf(
   const cardBg = cardBackgroundRgb(layout.pageBg, layout.pageBgColor);
 
   const sheetBg: [number, number, number] = layout.pageBg === 'dark' ? [15, 23, 42] : [255, 255, 255];
-  const cutColor = toPdfColor([60, 64, 75]);
+  const cutColor = toPdfColor([60, 64, 75], colorMode);
   const dash = [0.1 * PT_PER_INCH, 0.05 * PT_PER_INCH];
 
   for (let sIdx = 0; sIdx < sheetIndicesToExport.length; sIdx++) {
     const sheetNum = sheetIndicesToExport[sIdx];
     const page = doc.addPage([sheetWPt, sheetHPt]);
-    page.drawRectangle({ x: 0, y: 0, width: sheetWPt, height: sheetHPt, color: toPdfColor(sheetBg) });
+    page.drawRectangle({ x: 0, y: 0, width: sheetWPt, height: sheetHPt, color: toPdfColor(sheetBg, colorMode) });
 
     for (let row = 0; row < rows; row++) {
       for (let col = 0; col < cols; col++) {
@@ -241,6 +246,7 @@ export async function exportBulkSheetAsPdf(
                   bgType: layout.bgType,
                   qrColor: layout.qrColor,
                   innerPaddingPx: layout.innerPaddingPx,
+                  colorMode,
                 },
                 exportDpi,
                 sourcePdfCache
@@ -259,6 +265,7 @@ export async function exportBulkSheetAsPdf(
             template: drawsTemplate ? templateLayer : null,
             templateInFront: layout.templateLayer === 'front',
             qr,
+            colorMode,
           });
 
           if (showSlotNumbers) {
@@ -267,7 +274,7 @@ export async function exportBulkSheetAsPdf(
               y: sheetHPt - (cellY + 0.18) * PT_PER_INCH,
               size: 8,
               font: await font(),
-              color: toPdfColor([140, 140, 140]),
+              color: toPdfColor([140, 140, 140], colorMode),
             });
           }
         }

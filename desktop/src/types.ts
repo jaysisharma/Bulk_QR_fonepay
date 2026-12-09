@@ -86,6 +86,10 @@ export interface BulkQrItem {
   /** Original QR PDF (data URL) and 0-based page, so PDF exports can embed it as vectors. */
   sourcePdfUrl?: string;
   sourcePdfPage?: number;
+  /** Crop (fractions of the rendered page) applied for "trim margins"; shared across a batch. */
+  trimFrac?: { x: number; y: number; w: number; h: number };
+  /** width / height of the rendered page */
+  aspect?: number;
 }
 
 export interface BulkSheetConfig {

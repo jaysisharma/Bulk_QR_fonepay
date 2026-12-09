@@ -22,6 +22,11 @@ import {
 } from './types';
 import {
   renderPdfPageToDataUrl,
+  cropToFraction,
+  trimResultToFraction,
+  unifyTrimFractions,
+  FULL_TRIM,
+  type TrimFraction,
   PRINT_SCALE,
   PRINT_MAX_RENDER_PX,
   renderAllPdfPagesToDataUrls,
@@ -823,6 +828,68 @@ export default function App() {
     exportProjectBundle(bundle, `${baseName}-project.qrproj`);
   };
 
+  /**
+   * Crop every just-imported card the same way (see unifyTrimFractions). Uses the crop the
+   * single-card layout was set up with when the page shape matches, so bulk cards land in
+   * the QR box exactly like the card the template was designed with.
+   */
+  const unifyBulkTrim = async (items: BulkQrItem[]) => {
+    if (!autoTrimMargins || items.length === 0) return;
+    const measured = items.filter((it) => it.trimFrac && it.aspect);
+    if (measured.length === 0) return;
+
+    let reference: { frac: TrimFraction; aspect: number } | null = null;
+    if (customQr?.width && customQr?.height) {
+      const b = customQr.trimmedBounds;
+      reference = {
+        frac: b
+          ? {
+              x: b.x / customQr.width,
+              y: b.y / customQr.height,
+              w: b.width / customQr.width,
+              h: b.height / customQr.height,
+            }
+          : FULL_TRIM,
+        aspect: customQr.width / customQr.height,
+      };
+    }
+
+    const fracs = unifyTrimFractions(
+      measured.map((it) => ({ id: it.id, frac: it.trimFrac!, aspect: it.aspect! })),
+      reference
+    );
+    const near = (a: TrimFraction, b: TrimFraction) =>
+      Math.abs(a.x - b.x) < 0.002 &&
+      Math.abs(a.y - b.y) < 0.002 &&
+      Math.abs(a.w - b.w) < 0.002 &&
+      Math.abs(a.h - b.h) < 0.002;
+
+    const updates = new Map<string, Partial<BulkQrItem>>();
+    for (const it of measured) {
+      const f = fracs.get(it.id);
+      if (!f) continue;
+      if (near(f, it.trimFrac!)) {
+        updates.set(it.id, { trimFrac: f });
+        continue;
+      }
+      const trimmedUrl = await cropToFraction(it.rawUrl, f);
+      const patch: Partial<BulkQrItem> = { trimmedUrl, trimFrac: f };
+      try {
+        if (bgType === 'transparent') {
+          patch.transparentUrl = await createTransparentVersion(trimmedUrl, whiteThreshold);
+        } else if (bgType === 'black' && invertOnBlack) {
+          patch.invertedUrl = await createInvertedVersion(trimmedUrl);
+        }
+      } catch {
+        /* keep the previous variants */
+      }
+      updates.set(it.id, patch);
+    }
+    setBulkQrs((prev: BulkQrItem[]) =>
+      prev.map((q) => (updates.has(q.id) ? { ...q, ...updates.get(q.id) } : q))
+    );
+  };
+
   // Bulk File Processors
   // Bulk File Processors - Progressive & Instant Placement
   const handleProcessBulkFiles = async (files: FileList | File[]) => {
@@ -831,9 +898,14 @@ export default function App() {
 
     setIsProcessingBulk(true);
     setBulkProgress({ message: `Reading ${fileArray.length} QR files...`, percent: 0 });
+    // 4.5x = 324 ppi for a 4" card, enough that 300-450 DPI raster exports (transparent
+    // mode) are never enlarged. Memory is kept in check by freeing canvases and showing
+    // small preview thumbnails, not by lowering this.
+    const bulkRenderScale = 4.5;
 
     try {
       const pendingBatch: BulkQrItem[] = [];
+      const importedItems: BulkQrItem[] = [];
 
       for (let i = 0; i < fileArray.length; i++) {
         const file = fileArray[i];
@@ -846,7 +918,7 @@ export default function App() {
         let sourcePdfUrl: string | undefined;
         if (isPdf) {
           const [res, pdfUrl] = await Promise.all([
-            renderPdfPageToDataUrl(file, 4.5),
+            renderPdfPageToDataUrl(file, bulkRenderScale),
             readFileAsDataUrl(file),
           ]);
           rawUrl = res.dataUrl;
@@ -859,11 +931,15 @@ export default function App() {
         let trimmedUrl = rawUrl;
         let transparentUrl = rawUrl;
         let invertedUrl = rawUrl;
+        let trimFrac: TrimFraction | undefined;
+        let aspect: number | undefined;
 
         if (autoTrimMargins) {
           try {
             const trimRes = await trimImageWhitespace(rawUrl, whiteThreshold);
             trimmedUrl = trimRes.trimmedUrl;
+            trimFrac = trimResultToFraction(trimRes);
+            aspect = trimRes.width / trimRes.height;
           } catch {
             trimmedUrl = rawUrl;
           }
@@ -892,9 +968,12 @@ export default function App() {
           invertedUrl,
           sourcePdfUrl,
           sourcePdfPage: sourcePdfUrl ? 0 : undefined,
+          trimFrac,
+          aspect,
         };
 
         pendingBatch.push(item);
+        importedItems.push(item);
 
         // Progressively push into state so user sees images appear immediately
         if (pendingBatch.length % 5 === 0 || i === fileArray.length - 1) {
@@ -909,6 +988,7 @@ export default function App() {
           percent,
         });
       }
+      await unifyBulkTrim(importedItems);
     } catch (err) {
       console.error('Failed processing bulk files:', err);
       alert('Error processing some files.');
@@ -932,6 +1012,7 @@ export default function App() {
       });
 
       const pendingBatch: BulkQrItem[] = [];
+      const importedItems: BulkQrItem[] = [];
       const baseName = file.name.replace(/\.[^/.]+$/, '');
 
       for (let i = 0; i < pages.length; i++) {
@@ -940,10 +1021,14 @@ export default function App() {
         let transparentUrl = page.dataUrl;
         let invertedUrl = page.dataUrl;
 
+        let trimFrac: TrimFraction | undefined;
+        let aspect: number | undefined;
         if (autoTrimMargins) {
           try {
             const trimRes = await trimImageWhitespace(page.dataUrl, whiteThreshold);
             trimmedUrl = trimRes.trimmedUrl;
+            trimFrac = trimResultToFraction(trimRes);
+            aspect = trimRes.width / trimRes.height;
           } catch {
             trimmedUrl = page.dataUrl;
           }
@@ -963,7 +1048,7 @@ export default function App() {
           }
         }
 
-        pendingBatch.push({
+        const pageItem: BulkQrItem = {
           id: `${Date.now()}_page_${page.pageNumber}_${Math.random().toString(36).slice(2, 6)}`,
           name: `${baseName} - Page ${page.pageNumber}`,
           rawUrl: page.dataUrl,
@@ -972,7 +1057,11 @@ export default function App() {
           invertedUrl,
           sourcePdfUrl,
           sourcePdfPage: page.pageNumber - 1,
-        });
+          trimFrac,
+          aspect,
+        };
+        pendingBatch.push(pageItem);
+        importedItems.push(pageItem);
 
         if (pendingBatch.length % 5 === 0 || i === pages.length - 1) {
           const chunk = [...pendingBatch];
@@ -986,6 +1075,7 @@ export default function App() {
           percent,
         });
       }
+      await unifyBulkTrim(importedItems);
     } catch (err) {
       console.error('Failed processing multi-page PDF:', err);
       alert('Failed to extract pages from PDF.');
@@ -1171,8 +1261,17 @@ export default function App() {
       const dy = (moveEvt.clientY - current.startY) / pxPerInch;
 
       if (current.mode === 'move') {
-        const nextX = Math.max(0, Math.min(cardWidth - current.initW, current.initX + dx));
-        const nextY = Math.max(0, Math.min(cardHeight - current.initH, current.initY + dy));
+        // Free move: the QR may hang off the card for fine adjustments, but at least
+        // KEEP_VISIBLE inches stay on the card so it can never be dragged out of reach.
+        const KEEP_VISIBLE = 0.3;
+        const nextX = Math.max(
+          KEEP_VISIBLE - current.initW,
+          Math.min(cardWidth - KEEP_VISIBLE, current.initX + dx)
+        );
+        const nextY = Math.max(
+          KEEP_VISIBLE - current.initH,
+          Math.min(cardHeight - KEEP_VISIBLE, current.initY + dy)
+        );
         setQrX(Number(nextX.toFixed(4)));
         setQrY(Number(nextY.toFixed(4)));
         return;

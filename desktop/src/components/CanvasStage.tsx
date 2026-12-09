@@ -57,7 +57,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   const isWhitePage = pageBg === 'white';
 
   return (
-    <main className="flex-1 relative overflow-auto p-8 flex items-center justify-center bg-[radial-gradient(#1e2230_1px,transparent_1px)] [background-size:20px_20px]">
+    <main className="flex-1 relative overflow-auto p-32 flex items-center justify-center bg-[radial-gradient(#1e2230_1px,transparent_1px)] [background-size:20px_20px]">
       <div
         id="printable-card-wrapper"
         className="flex items-center justify-center shrink-0"
@@ -67,7 +67,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         <div
           ref={templateStageRef}
           id="printable-card"
-          className={`relative rounded-none overflow-hidden select-none transition-all shadow-2xl ${
+          className={`relative rounded-none select-none transition-all shadow-2xl ${
             isWhitePage
               ? 'bg-white ring-1 ring-slate-300 shadow-xl shadow-black/20'
               : pageBg === 'dark'

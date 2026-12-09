@@ -1,6 +1,12 @@
 import {
+  PDFArray,
   PDFDocument,
+  PDFName,
+  PDFRawStream,
+  PDFStream,
   StandardFonts,
+  cmyk,
+  decodePDFRawStream,
   rgb,
   type PDFEmbeddedPage,
   type PDFFont,
@@ -9,6 +15,14 @@ import {
 } from 'pdf-lib';
 import type { BgType, PageBgType } from '../types';
 import { trimImageWhitespace } from './imageUtils';
+
+/**
+ * 'rgb': colours stay as the artwork has them (default).
+ * 'cmyk': print mode. Pure black text/line art becomes single-ink K100 black (not a
+ * four-ink RGB-converted "rich" black), and colours the app draws itself are CMYK.
+ * Embedded photos/logos and raster layers are not re-profiled; they keep their own colours.
+ */
+export type ColorMode = 'rgb' | 'cmyk';
 
 /** PDF user space is 72 points per inch. */
 export const PT_PER_INCH = 72;
@@ -23,6 +37,7 @@ export type TemplateLayer =
   | { kind: 'raster'; image: PDFImage };
 
 export interface CardDrawSpec {
+  colorMode?: ColorMode;
   /** Card position and size on the page, in inches from the top-left corner. */
   x: number;
   y: number;
@@ -58,6 +73,8 @@ export interface QrVectorSource {
    * non-white area found in this image, matching the app's "trim margins" result.
    */
   trimFromRasterUrl?: string | null;
+  /** Crop as fractions of the page (shared across a batch); wins over trimFromRasterUrl. */
+  trimFrac?: { x: number; y: number; w: number; h: number } | null;
   whiteThreshold?: number;
 }
 
@@ -99,16 +116,27 @@ function imageSize(url: string): Promise<{ width: number; height: number }> {
 export async function embedQrPdfPage(
   doc: PDFDocument,
   source: QrVectorSource,
-  cache: SourcePdfCache
+  cache: SourcePdfCache,
+  colorMode: ColorMode = 'rgb'
 ): Promise<PDFEmbeddedPage | null> {
   try {
     const sourceDoc = await loadSourcePdf(cache, source.pdfUrl);
+    if (colorMode === 'cmyk') convertPureBlackToK(sourceDoc, source.pageIndex);
     const page = sourceDoc.getPage(source.pageIndex);
     if (page.getRotation().angle % 360 !== 0) return null;
     const crop = page.getCropBox();
     let box = { left: crop.x, bottom: crop.y, right: crop.x + crop.width, top: crop.y + crop.height };
 
-    if (source.trimFromRasterUrl) {
+    if (source.trimFrac) {
+      const f = source.trimFrac;
+      const top = crop.y + crop.height;
+      box = {
+        left: crop.x + f.x * crop.width,
+        right: crop.x + (f.x + f.w) * crop.width,
+        top: top - f.y * crop.height,
+        bottom: top - (f.y + f.h) * crop.height,
+      };
+    } else if (source.trimFromRasterUrl) {
       const [{ bounds }, size] = await Promise.all([
         trimImageWhitespace(source.trimFromRasterUrl, source.whiteThreshold ?? 235),
         imageSize(source.trimFromRasterUrl),
@@ -174,10 +202,12 @@ export function readFileAsDataUrl(file: File): Promise<string> {
  */
 export async function embedTemplatePdfPage(
   doc: PDFDocument,
-  templatePdfDataUrl: string
+  templatePdfDataUrl: string,
+  colorMode: ColorMode = 'rgb'
 ): Promise<PDFEmbeddedPage | null> {
   try {
     const source = await PDFDocument.load(await dataUrlToBytes(templatePdfDataUrl));
+    if (colorMode === 'cmyk') convertPureBlackToK(source, 0);
     const page = source.getPage(0);
     if (page.getRotation().angle % 360 !== 0) return null;
     // Use the CropBox (what PDF viewers and the on-screen preview show), not the MediaBox
@@ -218,8 +248,65 @@ export function cardBackgroundRgb(
   }
 }
 
-export function toPdfColor([r, g, b]: [number, number, number]) {
+export function toPdfColor([r, g, b]: [number, number, number], mode: ColorMode = 'rgb') {
+  if (mode === 'cmyk') {
+    // Plain RGB -> CMYK with full black generation: black is K only, white is no ink.
+    const rr = r / 255;
+    const gg = g / 255;
+    const bb = b / 255;
+    const k = 1 - Math.max(rr, gg, bb);
+    if (k >= 1) return cmyk(0, 0, 0, 1);
+    return cmyk((1 - rr - k) / (1 - k), (1 - gg - k) / (1 - k), (1 - bb - k) / (1 - k), k);
+  }
   return rgb(r / 255, g / 255, b / 255);
+}
+
+const convertedPages = new WeakSet<object>();
+
+/**
+ * Rewrites a source page's pure-black fills/strokes (`0 0 0 rg`, `0 g`, ...) to single-ink
+ * K100 black (`0 0 0 1 k`) so print mode doesn't turn text and line art into RGB black.
+ * Edits the page's content stream in place, once; call before embedding the page.
+ */
+export function convertPureBlackToK(doc: PDFDocument, pageIndex: number): void {
+  const page = doc.getPage(pageIndex);
+  if (convertedPages.has(page.node)) return;
+  convertedPages.add(page.node);
+
+  const contents = page.node.Contents();
+  const streams: PDFStream[] = [];
+  if (contents instanceof PDFArray) {
+    for (let i = 0; i < contents.size(); i++) {
+      const st = contents.lookup(i, PDFStream);
+      if (st) streams.push(st);
+    }
+  } else if (contents instanceof PDFStream) {
+    streams.push(contents);
+  }
+  if (streams.length === 0) return;
+
+  const decoder = new TextDecoder('latin1');
+  const text = streams
+    .map((st) => {
+      const bytes =
+        st instanceof PDFRawStream ? decodePDFRawStream(st).decode() : st.getContents();
+      return decoder.decode(bytes);
+    })
+    .join('\n');
+
+  const num0 = '0(?:\\.0+)?';
+  const rgbBlack = new RegExp(`(^|\\s)${num0} ${num0} ${num0} (rg|RG)(?=\\s|$)`, 'g');
+  const grayBlack = new RegExp(`(^|\\s)${num0} (g|G)(?=\\s|$)`, 'g');
+  const out = text
+    .replace(rgbBlack, (_m, pre, op) => `${pre}0 0 0 1 ${op === 'rg' ? 'k' : 'K'}`)
+    .replace(grayBlack, (_m, pre, op) => `${pre}0 0 0 1 ${op === 'g' ? 'k' : 'K'}`);
+  if (out === text) return;
+
+  // latin1 round-trip is byte-exact
+  const bytes = new Uint8Array(out.length);
+  for (let i = 0; i < out.length; i++) bytes[i] = out.charCodeAt(i) & 0xff;
+  const ref = doc.context.register(doc.context.flateStream(bytes));
+  page.node.set(PDFName.of('Contents'), ref);
 }
 
 /** Draws one card (background, template, QR) onto a page, honouring the layer order. */
@@ -235,7 +322,7 @@ export function drawCard(page: PDFPage, spec: CardDrawSpec): void {
   const cardBox = box(spec.x, spec.y, spec.width, spec.height);
 
   if (spec.background) {
-    page.drawRectangle({ ...cardBox, color: toPdfColor(spec.background) });
+    page.drawRectangle({ ...cardBox, color: toPdfColor(spec.background, spec.colorMode) });
   }
 
   const drawTemplate = () => {
@@ -256,7 +343,7 @@ export function drawCard(page: PDFPage, spec: CardDrawSpec): void {
       return;
     }
     const { page: qrPage, backing, paddingIn } = q.layer;
-    if (backing) page.drawRectangle({ ...qrBox, color: toPdfColor(backing) });
+    if (backing) page.drawRectangle({ ...qrBox, color: toPdfColor(backing, spec.colorMode) });
     // Fit inside the padded box, keeping the QR's aspect ratio, centred (same as raster)
     const pad = paddingIn * PT_PER_INCH;
     const availW = Math.max(0.01, qrBox.width - pad * 2);

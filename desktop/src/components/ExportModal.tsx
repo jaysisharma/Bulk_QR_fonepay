@@ -33,6 +33,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 }) => {
   const [format, setFormat] = useState<'png' | 'pdf'>('pdf');
   const [dpi, setDpi] = useState<number>(600);
+  const [colorMode, setColorMode] = useState<'rgb' | 'cmyk'>('rgb');
   const [filename, setFilename] = useState<string>('qr-card-design');
   const [exportPageBg, setExportPageBg] = useState<PageBgType>(options.pageBg || 'white');
   const [isExporting, setIsExporting] = useState<boolean>(false);
@@ -50,6 +51,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     ...options,
     pageBg: exportPageBg,
     dpi,
+    colorMode,
   };
 
   const handleDownload = async () => {
@@ -211,6 +213,47 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               ))}
             </div>
           </div>
+
+
+          {/* Colour mode (PDF only) */}
+          {format === 'pdf' && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-slate-300 uppercase tracking-wider">
+                  PDF Colour Mode
+                </span>
+                <span className="font-mono text-indigo-400 text-[11px]">
+                  {colorMode === 'cmyk' ? 'CMYK (print)' : 'RGB (screen)'}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {[
+                  { value: 'rgb' as const, label: 'RGB', sub: 'Colours as designed' },
+                  { value: 'cmyk' as const, label: 'CMYK', sub: 'Pure K100 black for print' },
+                ].map((item) => (
+                  <button
+                    key={item.value}
+                    type="button"
+                    onClick={() => setColorMode(item.value)}
+                    className={`p-2 rounded-lg border text-center transition cursor-pointer ${
+                      colorMode === item.value
+                        ? 'bg-indigo-600/20 border-indigo-500 text-indigo-200 shadow-sm'
+                        : 'bg-slate-950/40 border-slate-800 text-slate-400 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="text-xs font-medium">{item.label}</div>
+                    <div className="text-[9px] text-slate-500">{item.sub}</div>
+                  </button>
+                ))}
+              </div>
+              {colorMode === 'cmyk' && (
+                <p className="text-[10px] text-slate-500 leading-snug">
+                  Black text and line art become single-ink black. Photos, logos and image
+                  layers keep their own colours, so ask your printer to convert them if needed.
+                </p>
+              )}
+            </div>
+          )}
 
           {/* Page Background Choice for Print/Export */}
           <div className="space-y-2">

@@ -260,8 +260,6 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
               </div>
               <input
                 type="number"
-                min={0}
-                max={Math.max(0, Number((cardWidth - qrWidth).toFixed(4)))}
                 step={0.01}
                 value={qrX}
                 onChange={(e) => onXChange(Number(parseFloat(e.target.value) || 0))}
@@ -277,8 +275,6 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
               </div>
               <input
                 type="number"
-                min={0}
-                max={Math.max(0, Number((cardHeight - qrHeight).toFixed(4)))}
                 step={0.01}
                 value={qrY}
                 onChange={(e) => onYChange(Number(parseFloat(e.target.value) || 0))}

@@ -13,6 +13,7 @@ import {
   type BulkSheetConfig,
   type UploadedQrInfo,
 } from '../types';
+import { useThumbnail } from '../utils/thumbnails';
 import { getQrItemForSlot, getActiveQrUrlForBulkItem, slotHasCard } from '../utils/bulkExportUtils';
 import { Maximize2, Sparkles, FileImage, FileText } from 'lucide-react';
 
@@ -32,6 +33,31 @@ interface BulkSheetStageProps {
   /** Mouse wheel zoom / drag-to-pan report the new view here */
   onViewChange?: (zoom: number, pan: { x: number; y: number }) => void;
 }
+
+/** Slot preview image, decoded at about the on-screen size, not the full export size. */
+const QrPreviewImage: React.FC<{ url: string; alt: string; displayPx: number }> = ({
+  url,
+  alt,
+  displayPx,
+}) => {
+  const thumb = useThumbnail(url, displayPx);
+  if (!thumb) return null;
+  return (
+    <img
+      src={thumb}
+      alt={alt}
+      className="pointer-events-none block select-none"
+      style={{
+        maxWidth: '100%',
+        maxHeight: '100%',
+        width: 'auto',
+        height: 'auto',
+        objectFit: 'contain',
+      }}
+      draggable={false}
+    />
+  );
+};
 
 export const BulkSheetStage: React.FC<BulkSheetStageProps> = ({
   zoom,
@@ -291,18 +317,15 @@ export const BulkSheetStage: React.FC<BulkSheetStageProps> = ({
                         className="w-full h-full flex items-center justify-center overflow-hidden"
                         style={{ padding: `${layout.innerPaddingPx}px` }}
                       >
-                        <img
-                          src={activeQrUrl}
+                        <QrPreviewImage
+                          url={activeQrUrl}
                           alt={`QR #${globalSlotIndex + 1}`}
-                          className="pointer-events-none block select-none"
-                          style={{
-                            maxWidth: '100%',
-                            maxHeight: '100%',
-                            width: 'auto',
-                            height: 'auto',
-                            objectFit: 'contain',
-                          }}
-                          draggable={false}
+                          displayPx={
+                            Math.max(layout.qrWidth * scaleX, layout.qrHeight * scaleY) *
+                            96 *
+                            zoom *
+                            (window.devicePixelRatio || 1)
+                          }
                         />
                       </div>
                     </div>

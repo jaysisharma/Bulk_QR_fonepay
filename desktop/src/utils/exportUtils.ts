@@ -5,6 +5,7 @@ import {
   cardBackgroundRgb,
   drawCard,
   embedQrPdfPage,
+  type ColorMode,
   embedTemplatePdfPage,
   newPdf,
   pdfToBlob,
@@ -19,6 +20,8 @@ import { TARGET_WIDTH_INCH, TARGET_HEIGHT_INCH, type BgType, type PageBgType } f
 
 export interface ExportCardOptions {
   dpi?: number;
+  /** PDF colour mode; 'cmyk' = K-only black + CMYK drawn colours. Default 'rgb'. */
+  colorMode?: ColorMode;
   templateUrl: string | null;
   /** Original template PDF (data URL); when present, PDF export embeds it as vectors. */
   templatePdfUrl?: string | null;
@@ -226,12 +229,13 @@ function drawImageContained(
     fitY = boxY;
   }
 
-  // QR modules are hard-edged squares: when the source is enlarged, smoothing turns
-  // those edges into grey blur. Nearest-neighbour keeps them crisp. When shrinking,
-  // smoothing is still needed to avoid aliasing.
-  const isUpscaling = fitW > imgW || fitH > imgH;
+  // A tiny blocky QR (e.g. 100 px) enlarged a lot stays crisp with nearest-neighbour;
+  // smoothing would turn its squares into grey blur. But a full card or a rendered PDF
+  // page (text, logos, curves) only slightly enlarged looks stair-stepped that way, so
+  // it needs smoothing. Nearest-neighbour only for big enlargements.
+  const upscale = Math.max(fitW / imgW, fitH / imgH);
   const prevSmoothing = ctx.imageSmoothingEnabled;
-  ctx.imageSmoothingEnabled = !isUpscaling;
+  ctx.imageSmoothingEnabled = upscale < 3;
   ctx.drawImage(img, fitX, fitY, fitW, fitH);
   ctx.imageSmoothingEnabled = prevSmoothing;
 }
@@ -295,6 +299,7 @@ export async function exportCardAsPdf(
     template,
     templateInFront: options.templateLayer === 'front',
     qr,
+    colorMode: options.colorMode,
   });
 
   triggerBlobDownload(await pdfToBlob(doc), filename);
@@ -306,7 +311,7 @@ export async function exportCardAsPdf(
  */
 export async function buildTemplateLayer(
   doc: PDFDocument,
-  options: Pick<ExportCardOptions, 'templateUrl' | 'templatePdfUrl' | 'showTemplateImage' | 'templateLayer'>,
+  options: Pick<ExportCardOptions, 'templateUrl' | 'templatePdfUrl' | 'showTemplateImage' | 'templateLayer' | 'colorMode'>,
   exportDpi: number,
   cardWidth: number,
   cardHeight: number
@@ -314,7 +319,7 @@ export async function buildTemplateLayer(
   if (!options.templateUrl || options.showTemplateImage === false) return null;
 
   if (options.templatePdfUrl) {
-    const page = await embedTemplatePdfPage(doc, options.templatePdfUrl);
+    const page = await embedTemplatePdfPage(doc, options.templatePdfUrl, options.colorMode);
     if (page) return { kind: 'vector', page };
   }
 
@@ -349,7 +354,7 @@ export async function buildQrLayer(
   pdfCache: SourcePdfCache
 ): Promise<QrLayer> {
   if (options.activeQrImageUrl && options.activeQrPdf) {
-    const page = await embedQrPdfPage(doc, options.activeQrPdf, pdfCache);
+    const page = await embedQrPdfPage(doc, options.activeQrPdf, pdfCache, options.colorMode);
     if (page) {
       return {
         kind: 'vector',

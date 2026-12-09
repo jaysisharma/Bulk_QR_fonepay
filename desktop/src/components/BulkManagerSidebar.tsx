@@ -1,3 +1,4 @@
+import { useThumbnail } from '../utils/thumbnails';
 import React from 'react';
 import {
   Grid3x3,
@@ -56,6 +57,18 @@ interface BulkManagerSidebarProps {
   autoTrimMargins: boolean;
   onToggleAutoTrim: () => void;
 }
+
+/** 20 px queue thumbnail; decodes a tiny copy instead of the full-size QR image. */
+const QueueThumb: React.FC<{ url: string; alt: string }> = ({ url, alt }) => {
+  const thumb = useThumbnail(url, 64);
+  return (
+    <img
+      src={thumb ?? undefined}
+      alt={alt}
+      className="w-5 h-5 rounded bg-white object-contain shrink-0"
+    />
+  );
+};
 
 export const BulkManagerSidebar: React.FC<BulkManagerSidebarProps> = ({
   bulkQrs,
@@ -549,11 +562,7 @@ export const BulkManagerSidebar: React.FC<BulkManagerSidebarProps> = ({
                     <span className="text-[10px] font-mono text-slate-500 w-5 shrink-0 text-right">
                       #{idx + 1}
                     </span>
-                    <img
-                      src={item.trimmedUrl || item.rawUrl}
-                      alt={item.name}
-                      className="w-5 h-5 rounded bg-white object-contain shrink-0"
-                    />
+                    <QueueThumb url={item.trimmedUrl || item.rawUrl} alt={item.name} />
                     <span className="text-slate-300 truncate" title={item.name}>
                       {item.name}
                     </span>
