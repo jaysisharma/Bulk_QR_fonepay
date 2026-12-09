@@ -83,6 +83,9 @@ export interface BulkQrItem {
   trimmedUrl: string;
   transparentUrl: string;
   invertedUrl: string;
+  /** Original QR PDF (data URL) and 0-based page, so PDF exports can embed it as vectors. */
+  sourcePdfUrl?: string;
+  sourcePdfPage?: number;
 }
 
 export interface BulkSheetConfig {
@@ -104,6 +107,8 @@ export interface UploadedQrInfo {
   invertedUrl: string;
   name: string;
   type: 'image' | 'pdf';
+  /** Original uploaded PDF (data URL). Lets PDF exports embed the QR as vectors. */
+  sourcePdfUrl?: string;
   pageCount?: number;
   currentPage?: number;
   width?: number;
@@ -114,6 +119,8 @@ export interface UploadedQrInfo {
 export interface TemplateInfo {
   url: string | null;
   name: string | null;
+  /** Original uploaded PDF (data URL). Lets PDF exports embed the template as vectors. */
+  sourcePdfUrl?: string;
   width?: number;
   height?: number;
   size?: string;

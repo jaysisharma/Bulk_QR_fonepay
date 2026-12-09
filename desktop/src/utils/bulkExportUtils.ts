@@ -1,4 +1,3 @@
-import { jsPDF } from 'jspdf';
 import {
   SHEET_COLS,
   SHEET_ROWS,
@@ -10,7 +9,25 @@ import {
   type TemplateInfo,
   type UploadedQrInfo,
 } from '../types';
-import { renderCompositeCanvas, triggerBlobDownload } from './exportUtils';
+import {
+  buildQrLayer,
+  buildTemplateLayer,
+  renderCompositeCanvas,
+  triggerBlobDownload,
+} from './exportUtils';
+import {
+  PT_PER_INCH,
+  canUseVectorQr,
+  cardBackgroundRgb,
+  drawCard,
+  newPdf,
+  pdfToBlob,
+  toPdfColor,
+  type CardDrawSpec,
+  type QrLayer,
+  type QrVectorSource,
+  type SourcePdfCache,
+} from './pdfExport';
 
 export interface BulkExportOptions {
   layout: SavedLayoutState;
@@ -52,6 +69,24 @@ export function getActiveQrUrlForBulkItem(
 }
 
 /**
+ * The original-PDF source for a bulk QR, when it can be exported as vectors with the
+ * current layout (see canUseVectorQr). Trimming follows the layout's trim setting.
+ */
+export function getActiveQrVectorForBulkItem(
+  item: BulkQrItem | null | undefined,
+  layout: SavedLayoutState
+): QrVectorSource | null {
+  if (!item?.sourcePdfUrl) return null;
+  if (!canUseVectorQr(layout.bgType, layout.invertOnBlack)) return null;
+  return {
+    pdfUrl: item.sourcePdfUrl,
+    pageIndex: item.sourcePdfPage ?? 0,
+    trimFromRasterUrl: layout.autoTrimMargins ? item.rawUrl : null,
+    whiteThreshold: layout.whiteThreshold,
+  };
+}
+
+/**
  * Whether a slot gets a card (template) at all. Slots left empty by "Leave Blank"
  * stay blank; an empty sheet (no QRs loaded) still previews the template everywhere.
  */
@@ -90,6 +125,8 @@ export function getQrItemForSlot(
       trimmedUrl: customQr.trimmedOriginalUrl,
       transparentUrl: customQr.transparentUrl,
       invertedUrl: customQr.invertedUrl,
+      sourcePdfUrl: customQr.sourcePdfUrl,
+      sourcePdfPage: 0,
     };
   }
   return null;
@@ -136,31 +173,44 @@ export async function exportBulkSheetAsPdf(
     ? Array.from({ length: totalSheets }, (_, i) => i)
     : [activeSheetIndex];
 
-  const pdf = new jsPDF({
-    orientation: sheetW > sheetH ? 'landscape' : 'portrait',
-    unit: 'in',
-    format: [sheetW, sheetH],
-  });
+  const { doc, font } = await newPdf();
+  const sheetWPt = sheetW * PT_PER_INCH;
+  const sheetHPt = sheetH * PT_PER_INCH;
+
+  // Layered export: the template is embedded ONCE (as the original vector PDF page when
+  // available, otherwise a lossless high-res image) and reused in every slot; each QR is
+  // its own lossless PNG on top. Sharp output, no JPEG artifacts, and a small file.
+  if (onProgress) onProgress('Preparing template...', 1);
+  const templateLayer = await buildTemplateLayer(
+    doc,
+    {
+      templateUrl: template.url,
+      templatePdfUrl: template.sourcePdfUrl,
+      showTemplateImage: layout.showTemplateImage,
+    },
+    exportDpi,
+    cellW,
+    cellH
+  );
+
+  const qrBox = {
+    x: layout.qrX * (cellW / cardW),
+    y: layout.qrY * (cellH / cardH),
+    w: layout.qrWidth * (cellW / cardW),
+    h: layout.qrHeight * (cellH / cardH),
+  };
+  const embeddedQrs = new Map<string, QrLayer>();
+  const sourcePdfCache: SourcePdfCache = new Map();
+  const cardBg = cardBackgroundRgb(layout.pageBg, layout.pageBgColor);
+
+  const sheetBg: [number, number, number] = layout.pageBg === 'dark' ? [15, 23, 42] : [255, 255, 255];
+  const cutColor = toPdfColor([60, 64, 75]);
+  const dash = [0.1 * PT_PER_INCH, 0.05 * PT_PER_INCH];
 
   for (let sIdx = 0; sIdx < sheetIndicesToExport.length; sIdx++) {
     const sheetNum = sheetIndicesToExport[sIdx];
-    if (sIdx > 0) {
-      pdf.addPage([sheetW, sheetH]);
-    }
-
-    // Set page background fill if configured
-    const effectivePageColor =
-      layout.pageBg === 'white'
-        ? [255, 255, 255]
-        : layout.pageBg === 'dark'
-        ? [15, 23, 42]
-        : [255, 255, 255];
-
-    pdf.setFillColor(effectivePageColor[0], effectivePageColor[1], effectivePageColor[2]);
-    pdf.rect(0, 0, sheetW, sheetH, 'F');
-
-    // Pre-cache unique rendered cards to optimize speed
-    const renderedCardCache = new Map<string, string>();
+    const page = doc.addPage([sheetWPt, sheetHPt]);
+    page.drawRectangle({ x: 0, y: 0, width: sheetWPt, height: sheetHPt, color: toPdfColor(sheetBg) });
 
     for (let row = 0; row < rows; row++) {
       for (let col = 0; col < cols; col++) {
@@ -171,57 +221,54 @@ export async function exportBulkSheetAsPdf(
         const cellY = row * cellH;
 
         const activeQrUrl = qrItem ? getActiveQrUrlForBulkItem(qrItem, layout) : null;
-        const hasCardToRender =
-        activeQrUrl ||
-        (template.url && layout.showTemplateImage !== false && slotHasCard(qrItem, bulkQrs, customQr));
+        const drawsTemplate = !!templateLayer && slotHasCard(qrItem, bulkQrs, customQr);
 
-        if (hasCardToRender) {
-          const cacheKey = activeQrUrl && qrItem ? qrItem.id : '__empty_template_card__';
-          let cardDataUrl = renderedCardCache.get(cacheKey);
-
-          if (!cardDataUrl) {
-            const cellCanvas = await renderCompositeCanvas({
-              dpi: exportDpi, // Ultra-sharp print resolution per card (450 or 600 DPI)
-              templateUrl: template.url,
-              activeQrImageUrl: activeQrUrl,
-              qrX: layout.qrX * (cellW / cardW),
-              qrY: layout.qrY * (cellH / cardH),
-              qrWidth: layout.qrWidth * (cellW / cardW),
-              qrHeight: layout.qrHeight * (cellH / cardH),
-              bgType: layout.bgType,
-              qrColor: layout.qrColor,
-              innerPaddingPx: layout.innerPaddingPx,
-              pageBg: layout.pageBg,
-              pageBgColor: layout.pageBgColor,
-              showTemplateImage: layout.showTemplateImage,
-              templateLayer: layout.templateLayer,
-              cardWidth: cellW,
-              cardHeight: cellH,
-            });
-            cardDataUrl = cellCanvas.toDataURL('image/jpeg', 0.90);
-            // Cache if card is repeated or empty template card to avoid re-rendering
-            if (fillStrategy === 'repeat' || bulkQrs.length < 20 || !activeQrUrl) {
-              renderedCardCache.set(cacheKey, cardDataUrl);
+        if (activeQrUrl || drawsTemplate) {
+          let qr: CardDrawSpec['qr'] = null;
+          if (activeQrUrl && qrItem) {
+            let layer = embeddedQrs.get(qrItem.id);
+            if (!layer) {
+              layer = await buildQrLayer(
+                doc,
+                {
+                  templateUrl: null,
+                  activeQrImageUrl: activeQrUrl,
+                  activeQrPdf: getActiveQrVectorForBulkItem(qrItem, layout),
+                  qrX: 0,
+                  qrY: 0,
+                  qrWidth: qrBox.w,
+                  qrHeight: qrBox.h,
+                  bgType: layout.bgType,
+                  qrColor: layout.qrColor,
+                  innerPaddingPx: layout.innerPaddingPx,
+                },
+                exportDpi,
+                sourcePdfCache
+              );
+              embeddedQrs.set(qrItem.id, layer);
             }
+            qr = { layer, x: qrBox.x, y: qrBox.y, width: qrBox.w, height: qrBox.h };
           }
 
-          // Draw card image into sheet cell via native JPEG stream
-          pdf.addImage(
-            cardDataUrl,
-            'JPEG',
-            cellX,
-            cellY,
-            cellW,
-            cellH,
-            undefined,
-            'FAST'
-          );
+          drawCard(page, {
+            x: cellX,
+            y: cellY,
+            width: cellW,
+            height: cellH,
+            background: cardBg,
+            template: drawsTemplate ? templateLayer : null,
+            templateInFront: layout.templateLayer === 'front',
+            qr,
+          });
 
-          // Optional slot numbering
           if (showSlotNumbers) {
-            pdf.setFontSize(8);
-            pdf.setTextColor(140, 140, 140);
-            pdf.text(`#${globalSlotIndex + 1}`, cellX + 0.1, cellY + 0.18);
+            page.drawText(`#${globalSlotIndex + 1}`, {
+              x: (cellX + 0.1) * PT_PER_INCH,
+              y: sheetHPt - (cellY + 0.18) * PT_PER_INCH,
+              size: 8,
+              font: await font(),
+              color: toPdfColor([140, 140, 140]),
+            });
           }
         }
 
@@ -236,37 +283,33 @@ export async function exportBulkSheetAsPdf(
       }
     }
 
-    // Draw Cutting / Guillotine Guide Lines
+    // Cutting / guillotine guide lines (vector)
     if (showCutGuides) {
-      // High-visibility, crisp dashed cutting lines for plotter / guillotine trimming
-      pdf.setDrawColor(60, 64, 75); // Dark slate for sharp contrast on light and dark backgrounds
-      pdf.setLineWidth(cutLineThicknessPt / 72); // pt -> inch (PDF units are inches)
-      pdf.setLineDashPattern([0.1, 0.05], 0);
-
-      // Vertical column slicing lines
+      const thickness = cutLineThicknessPt;
       for (let c = 1; c < cols; c++) {
-        const x = c * cellW;
-        pdf.line(x, 0, x, sheetH);
+        const x = c * cellW * PT_PER_INCH;
+        page.drawLine({ start: { x, y: 0 }, end: { x, y: sheetHPt }, thickness, color: cutColor, dashArray: dash });
       }
-      // Horizontal row slicing lines
       for (let r = 1; r < rows; r++) {
-        const y = r * cellH;
-        pdf.line(0, y, sheetW, y);
+        const y = sheetHPt - r * cellH * PT_PER_INCH;
+        page.drawLine({ start: { x: 0, y }, end: { x: sheetWPt, y }, thickness, color: cutColor, dashArray: dash });
       }
-
-      // Outer sheet trim perimeter border
-      pdf.rect(0, 0, sheetW, sheetH, 'S');
-
-      // Reset dash pattern
-      pdf.setLineDashPattern([], 0);
+      page.drawRectangle({
+        x: 0,
+        y: 0,
+        width: sheetWPt,
+        height: sheetHPt,
+        borderWidth: thickness,
+        borderColor: cutColor,
+        borderDashArray: dash,
+      });
     }
-    renderedCardCache.clear();
   }
 
   if (onProgress) onProgress('Compiling PDF file...', 98);
-  const blob = pdf.output('blob');
+  const blob = await pdfToBlob(doc);
   if (filename) {
-    pdf.save(filename);
+    triggerBlobDownload(blob, filename);
   }
   return blob;
 }

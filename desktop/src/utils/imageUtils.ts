@@ -4,12 +4,22 @@ import pdfWorker from 'pdfjs-dist/build/pdf.worker.mjs?url';
 // Initialize PDF.js worker
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorker;
 
+/** Longest side (px) a rendered PDF page may reach. Guards memory on huge poster PDFs. */
+export const DEFAULT_MAX_RENDER_PX = 3000;
+
+/** PDF.js scale that renders a page at the given DPI (PDF user space is 72 units per inch). */
+export const PRINT_DPI = 600;
+export const PRINT_SCALE = PRINT_DPI / 72;
+/** Enough pixels for a ~10" card at 600 DPI. */
+export const PRINT_MAX_RENDER_PX = 6000;
+
 /**
  * Render first page of a PDF file to a high-DPI image data URL
  */
 export async function renderPdfPageToDataUrl(
   file: File,
-  scale = 1.5
+  scale = 1.5,
+  maxDimPx = DEFAULT_MAX_RENDER_PX
 ): Promise<{ dataUrl: string; width: number; height: number; pageCount: number }> {
   const arrayBuffer = await file.arrayBuffer();
   const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
@@ -18,7 +28,7 @@ export async function renderPdfPageToDataUrl(
   // Auto-cap scale so large poster PDFs do not blow up memory while maintaining crisp 1000px+ QR detail
   const baseViewport = page.getViewport({ scale: 1.0 });
   const maxDim = Math.max(baseViewport.width, baseViewport.height);
-  const targetScale = Math.min(scale, Math.max(1.0, 1200 / maxDim));
+  const targetScale = Math.min(scale, Math.max(1.0, maxDimPx / maxDim));
   const viewport = page.getViewport({ scale: targetScale });
 
   const canvas = document.createElement('canvas');
@@ -44,7 +54,8 @@ export async function renderPdfPageToDataUrl(
 export async function renderAllPdfPagesToDataUrls(
   file: File,
   scale = 1.5,
-  onProgress?: (current: number, total: number) => void
+  onProgress?: (current: number, total: number) => void,
+  maxDimPx = DEFAULT_MAX_RENDER_PX
 ): Promise<Array<{ pageNumber: number; dataUrl: string; width: number; height: number }>> {
   const arrayBuffer = await file.arrayBuffer();
   const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
@@ -55,7 +66,7 @@ export async function renderAllPdfPagesToDataUrls(
     const page = await pdf.getPage(i);
     const baseViewport = page.getViewport({ scale: 1.0 });
     const maxDim = Math.max(baseViewport.width, baseViewport.height);
-    const targetScale = Math.min(scale, Math.max(1.0, 1200 / maxDim));
+    const targetScale = Math.min(scale, Math.max(1.0, maxDimPx / maxDim));
     const viewport = page.getViewport({ scale: targetScale });
 
     const canvas = document.createElement('canvas');

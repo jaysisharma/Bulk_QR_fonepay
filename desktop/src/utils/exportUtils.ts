@@ -1,10 +1,30 @@
-import { jsPDF } from 'jspdf';
+import type { PDFDocument } from 'pdf-lib';
+import {
+  PT_PER_INCH,
+  canvasToPngBytes,
+  cardBackgroundRgb,
+  drawCard,
+  embedQrPdfPage,
+  embedTemplatePdfPage,
+  newPdf,
+  pdfToBlob,
+  qrBackingRgb,
+  type CardDrawSpec,
+  type QrLayer,
+  type QrVectorSource,
+  type SourcePdfCache,
+  type TemplateLayer,
+} from './pdfExport';
 import { TARGET_WIDTH_INCH, TARGET_HEIGHT_INCH, type BgType, type PageBgType } from '../types';
 
 export interface ExportCardOptions {
   dpi?: number;
   templateUrl: string | null;
+  /** Original template PDF (data URL); when present, PDF export embeds it as vectors. */
+  templatePdfUrl?: string | null;
   activeQrImageUrl: string | null;
+  /** Original PDF of the active QR; when present, PDF export embeds the QR as vectors. */
+  activeQrPdf?: QrVectorSource | null;
   qrX: number;
   qrY: number;
   qrWidth: number;
@@ -206,7 +226,14 @@ function drawImageContained(
     fitY = boxY;
   }
 
+  // QR modules are hard-edged squares: when the source is enlarged, smoothing turns
+  // those edges into grey blur. Nearest-neighbour keeps them crisp. When shrinking,
+  // smoothing is still needed to avoid aliasing.
+  const isUpscaling = fitW > imgW || fitH > imgH;
+  const prevSmoothing = ctx.imageSmoothingEnabled;
+  ctx.imageSmoothingEnabled = !isUpscaling;
   ctx.drawImage(img, fitX, fitY, fitW, fitH);
+  ctx.imageSmoothingEnabled = prevSmoothing;
 }
 
 /**
@@ -230,28 +257,128 @@ export async function exportCardAsPng(
 }
 
 /**
- * Export the composite card as a print-ready PDF matching 4.2035" × 6.7035"
+ * Export the card as a print-ready PDF at the card's exact size.
+ * Layered: card background (vector), template (the original PDF page embedded as
+ * vectors when available, otherwise a high-res image), and the QR as a lossless PNG.
  */
 export async function exportCardAsPdf(
   options: ExportCardOptions,
   filename = 'qr-card-template.pdf'
 ): Promise<void> {
-  // Render at 600 DPI for ultra-crisp print quality
   const exportDpi = Math.max(300, options.dpi || 600);
   const cardWidth = options.cardWidth || TARGET_WIDTH_INCH;
   const cardHeight = options.cardHeight || TARGET_HEIGHT_INCH;
 
-  const canvas = await renderCompositeCanvas({ ...options, dpi: exportDpi });
-  const imgDataUrl = canvas.toDataURL('image/png');
+  const { doc } = await newPdf();
+  const page = doc.addPage([cardWidth * PT_PER_INCH, cardHeight * PT_PER_INCH]);
 
-  const pdf = new jsPDF({
-    orientation: cardWidth > cardHeight ? 'landscape' : 'portrait',
-    unit: 'in',
-    format: [cardWidth, cardHeight],
+  const template = await buildTemplateLayer(doc, options, exportDpi, cardWidth, cardHeight);
+
+  let qr: CardDrawSpec['qr'] = null;
+  const hasQrLayer = !!options.activeQrImageUrl || options.allowFallbackQr === true;
+  if (hasQrLayer) {
+    qr = {
+      layer: await buildQrLayer(doc, options, exportDpi, new Map()),
+      x: options.qrX,
+      y: options.qrY,
+      width: options.qrWidth,
+      height: options.qrHeight,
+    };
+  }
+
+  drawCard(page, {
+    x: 0,
+    y: 0,
+    width: cardWidth,
+    height: cardHeight,
+    background: cardBackgroundRgb(options.pageBg, options.pageBgColor),
+    template,
+    templateInFront: options.templateLayer === 'front',
+    qr,
   });
 
-  pdf.addImage(imgDataUrl, 'PNG', 0, 0, cardWidth, cardHeight);
-  pdf.save(filename);
+  triggerBlobDownload(await pdfToBlob(doc), filename);
+}
+
+/**
+ * Builds the template layer for PDF export: the original PDF page as vectors when we
+ * have it, otherwise the template image rendered once at export DPI.
+ */
+export async function buildTemplateLayer(
+  doc: PDFDocument,
+  options: Pick<ExportCardOptions, 'templateUrl' | 'templatePdfUrl' | 'showTemplateImage' | 'templateLayer'>,
+  exportDpi: number,
+  cardWidth: number,
+  cardHeight: number
+): Promise<TemplateLayer | null> {
+  if (!options.templateUrl || options.showTemplateImage === false) return null;
+
+  if (options.templatePdfUrl) {
+    const page = await embedTemplatePdfPage(doc, options.templatePdfUrl);
+    if (page) return { kind: 'vector', page };
+  }
+
+  const canvas = await renderCompositeCanvas({
+    dpi: exportDpi,
+    templateUrl: options.templateUrl,
+    activeQrImageUrl: null,
+    allowFallbackQr: false,
+    qrX: 0,
+    qrY: 0,
+    qrWidth: 0,
+    qrHeight: 0,
+    bgType: 'transparent',
+    qrColor: '#000000',
+    innerPaddingPx: 0,
+    pageBg: 'transparent',
+    showTemplateImage: true,
+    cardWidth,
+    cardHeight,
+  });
+  return { kind: 'raster', image: await doc.embedPng(await canvasToPngBytes(canvas)) };
+}
+
+/**
+ * Builds the QR layer for PDF export: the original QR PDF as vectors when possible,
+ * otherwise the QR box rendered losslessly at export DPI.
+ */
+export async function buildQrLayer(
+  doc: PDFDocument,
+  options: ExportCardOptions,
+  exportDpi: number,
+  pdfCache: SourcePdfCache
+): Promise<QrLayer> {
+  if (options.activeQrImageUrl && options.activeQrPdf) {
+    const page = await embedQrPdfPage(doc, options.activeQrPdf, pdfCache);
+    if (page) {
+      return {
+        kind: 'vector',
+        page,
+        backing: qrBackingRgb(options.bgType),
+        paddingIn: options.innerPaddingPx / 96,
+      };
+    }
+  }
+  const qrCanvas = await renderQrBoxCanvas(options, exportDpi);
+  return { kind: 'image', image: await doc.embedPng(await canvasToPngBytes(qrCanvas)) };
+}
+
+/** Renders just the QR box (its white/black backing plus the QR) at export DPI. */
+export function renderQrBoxCanvas(
+  options: ExportCardOptions,
+  exportDpi: number
+): Promise<HTMLCanvasElement> {
+  return renderCompositeCanvas({
+    ...options,
+    dpi: exportDpi,
+    templateUrl: null,
+    showTemplateImage: false,
+    pageBg: 'transparent',
+    qrX: 0,
+    qrY: 0,
+    cardWidth: options.qrWidth,
+    cardHeight: options.qrHeight,
+  });
 }
 
 /**

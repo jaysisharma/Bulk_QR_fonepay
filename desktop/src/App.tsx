@@ -22,12 +22,15 @@ import {
 } from './types';
 import {
   renderPdfPageToDataUrl,
+  PRINT_SCALE,
+  PRINT_MAX_RENDER_PX,
   renderAllPdfPagesToDataUrls,
   readImageToDataUrl,
   trimImageWhitespace,
   createTransparentVersion,
   createInvertedVersion,
 } from './utils/imageUtils';
+import { canUseVectorQr, readFileAsDataUrl, type QrVectorSource } from './utils/pdfExport';
 import { HeaderBar } from './components/HeaderBar';
 import { CanvasStage } from './components/CanvasStage';
 import { InspectorSidebar } from './components/InspectorSidebar';
@@ -668,9 +671,13 @@ export default function App() {
 
     if (isPdf) {
       try {
-        const { dataUrl, width, height } = await renderPdfPageToDataUrl(file, 2.0);
+        const [{ dataUrl, width, height }, sourcePdfUrl] = await Promise.all([
+          renderPdfPageToDataUrl(file, PRINT_SCALE, PRINT_MAX_RENDER_PX),
+          readFileAsDataUrl(file),
+        ]);
         const newTemplate: TemplateInfo = {
           url: dataUrl,
+          sourcePdfUrl,
           name: file.name,
           width,
           height,
@@ -716,13 +723,18 @@ export default function App() {
       setIsProcessingQr(true);
       try {
         let rawDataUrl = '';
+        let sourcePdfUrl: string | undefined;
         let pageCount = 1;
         let width = 0;
         let height = 0;
 
         if (isPdf) {
-          const res = await renderPdfPageToDataUrl(file, 4.5);
+          const [res, pdfUrl] = await Promise.all([
+            renderPdfPageToDataUrl(file, 4.5),
+            readFileAsDataUrl(file),
+          ]);
           rawDataUrl = res.dataUrl;
+          sourcePdfUrl = pdfUrl;
           width = res.width;
           height = res.height;
           pageCount = res.pageCount;
@@ -747,6 +759,7 @@ export default function App() {
           invertedUrl: invertedDataUrl,
           name: file.name,
           type: isPdf ? 'pdf' : 'image',
+          sourcePdfUrl,
           pageCount,
           currentPage: 1,
           width,
@@ -830,9 +843,14 @@ export default function App() {
         if (!isPdf && !isImg) continue;
 
         let rawUrl = '';
+        let sourcePdfUrl: string | undefined;
         if (isPdf) {
-          const res = await renderPdfPageToDataUrl(file, 4.5);
+          const [res, pdfUrl] = await Promise.all([
+            renderPdfPageToDataUrl(file, 4.5),
+            readFileAsDataUrl(file),
+          ]);
           rawUrl = res.dataUrl;
+          sourcePdfUrl = pdfUrl;
         } else {
           const res = await readImageToDataUrl(file);
           rawUrl = res.dataUrl;
@@ -872,6 +890,8 @@ export default function App() {
           trimmedUrl,
           transparentUrl,
           invertedUrl,
+          sourcePdfUrl,
+          sourcePdfPage: sourcePdfUrl ? 0 : undefined,
         };
 
         pendingBatch.push(item);
@@ -903,6 +923,7 @@ export default function App() {
     setBulkProgress({ message: 'Reading multi-page PDF...', percent: 0 });
 
     try {
+      const sourcePdfUrl = await readFileAsDataUrl(file);
       const pages = await renderAllPdfPagesToDataUrls(file, 4.5, (cur, total) => {
         setBulkProgress({
           message: `Extracting page ${cur} of ${total}...`,
@@ -949,6 +970,8 @@ export default function App() {
           trimmedUrl,
           transparentUrl,
           invertedUrl,
+          sourcePdfUrl,
+          sourcePdfPage: page.pageNumber - 1,
         });
 
         if (pendingBatch.length % 5 === 0 || i === pages.length - 1) {
@@ -982,6 +1005,8 @@ export default function App() {
       trimmedUrl: customQr.trimmedOriginalUrl,
       transparentUrl: customQr.transparentUrl,
       invertedUrl: customQr.invertedUrl,
+      sourcePdfUrl: customQr.sourcePdfUrl,
+      sourcePdfPage: customQr.sourcePdfUrl ? 0 : undefined,
     };
     setBulkQrs([item]);
   };
@@ -1198,6 +1223,17 @@ export default function App() {
       ? customQr.trimmedOriginalUrl
       : customQr.rawOriginalUrl
     : null;
+
+  // Original PDF of the active QR, used by PDF export to embed it as vectors
+  const activeQrPdf: QrVectorSource | null =
+    customQr?.sourcePdfUrl && canUseVectorQr(bgType, invertOnBlack)
+      ? {
+          pdfUrl: customQr.sourcePdfUrl,
+          pageIndex: 0,
+          trimFromRasterUrl: autoTrimMargins ? customQr.rawOriginalUrl : null,
+          whiteThreshold,
+        }
+      : null;
 
   return (
     <div
@@ -1451,7 +1487,9 @@ export default function App() {
         onClose={() => setIsExportModalOpen(false)}
         options={{
           templateUrl: template.url,
+          templatePdfUrl: template.sourcePdfUrl ?? null,
           activeQrImageUrl,
+          activeQrPdf,
           qrX,
           qrY,
           qrWidth,
